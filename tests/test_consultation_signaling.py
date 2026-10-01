@@ -144,6 +144,14 @@ class TestConsultationFlaskEndpoints(unittest.TestCase):
         })
         self.assertEqual(leave_res.status_code, 200)
 
+    def test_api_ice_config(self):
+        res = self.client.get("/api/consultation/ice_config")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertIn("iceServers", data)
+        self.assertTrue(len(data["iceServers"]) >= 1)
+        self.assertIn("hasTurn", data)
+
 
 if __name__ == "__main__":
     unittest.main()

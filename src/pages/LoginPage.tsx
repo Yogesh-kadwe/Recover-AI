@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
+import { API_BASE_URL } from '../config';
 import type { UserRole } from '../types';
 import { Activity, Lock, Mail, UserCheck, Stethoscope, HeartPulse, Shield, ArrowRight } from 'lucide-react';
 
@@ -158,7 +159,7 @@ export const LoginPage: React.FC = () => {
                   window.google.accounts.id.initialize({
                     client_id: "629843647814-d7ep06jkculvjcmfvq6u7niut1osnv5d.apps.googleusercontent.com",
                     callback: (response: any) => {
-                      fetch("http://localhost:5000/api/auth/google", {
+                      fetch(`${API_BASE_URL}/api/auth/google`, {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ credential: response.credential })

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
+import { API_BASE_URL } from '../../config';
 import {
   Calendar,
   Clock,
@@ -27,8 +28,8 @@ export const AppointmentsPage: React.FC = () => {
     setLoading(true);
     try {
       const [aptRes, docRes] = await Promise.all([
-        fetch(`http://localhost:5000/api/appointments?patient_id=${currentPatient.id}`),
-        fetch('http://localhost:5000/api/doctors')
+        fetch(`${API_BASE_URL}/api/appointments?patient_id=${currentPatient.id}`),
+        fetch(`${API_BASE_URL}/api/doctors`)
       ]);
 
       if (aptRes.ok) {
@@ -69,7 +70,7 @@ export const AppointmentsPage: React.FC = () => {
 
   const handleCancel = async (aptId: string) => {
     try {
-      const res = await fetch(`http://localhost:5000/api/appointments/${aptId}/cancel`, {
+      const res = await fetch(`${API_BASE_URL}/api/appointments/${aptId}/cancel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Patient requested cancellation' })

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
+import { API_BASE_URL } from '../../config';
 import {
   Video,
   Mic,
@@ -18,18 +19,86 @@ import {
   Lock,
   ArrowRight,
   Radio,
+  SwitchCamera,
+  Maximize2,
+  LayoutGrid,
+  VolumeX,
+  Info,
+  CheckCircle2,
 } from 'lucide-react';
 
-const ICE_SERVERS: RTCConfiguration = {
+const DEFAULT_ICE_SERVERS: RTCConfiguration = {
   iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    { urls: ['stun:stun2.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
   ],
+  iceCandidatePoolSize: 10,
 };
 
 interface DoctorConsultationPageProps {
   initialRole?: 'patient' | 'doctor';
 }
+
+/**
+ * Safe clipboard helper for secure and non-secure contexts (e.g. mobile HTTP dev vs HTTPS prod).
+ */
+const copyToClipboard = async (text: string): Promise<boolean> => {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (err) {
+    console.warn('[Clipboard] navigator.clipboard write failed, using fallback:', err);
+  }
+
+  try {
+    const textArea = document.createElement('textarea');
+    textArea.value = text;
+    textArea.style.position = 'fixed';
+    textArea.style.left = '-999999px';
+    textArea.style.top = '-999999px';
+    textArea.setAttribute('readonly', '');
+    document.body.appendChild(textArea);
+    textArea.focus();
+    textArea.select();
+    const successful = document.execCommand('copy');
+    document.body.removeChild(textArea);
+    return successful;
+  } catch (fallbackErr) {
+    console.warn('[Clipboard] execCommand fallback failed:', fallbackErr);
+    return false;
+  }
+};
+
+/**
+ * Translate browser media capture errors into human-friendly explanations.
+ */
+const getFriendlyPermissionError = (err: any): string => {
+  const name = err?.name || '';
+  const message = err?.message || '';
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Camera and microphone access was denied. Please allow camera and microphone permissions in your browser address bar (click the lock or camera icon) and reload.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No camera or microphone hardware found on this device. Please connect a webcam or headset.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Camera or microphone is currently in use by another application or tab. Please close other video apps and retry.';
+  }
+  if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
+    return 'The requested camera resolution or facing mode is not supported by your camera hardware.';
+  }
+  if (name === 'SecurityError') {
+    return 'Media access is blocked due to security policies. In production, HTTPS is required for camera and microphone access.';
+  }
+  if (name === 'TypeError') {
+    return 'Invalid media constraints or unsupported browser environment.';
+  }
+  return `Unable to access camera or microphone: ${message || 'Unknown device error'}`;
+};
 
 export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ initialRole }) => {
   const { role: contextRole, currentPatient } = useApp();
@@ -49,15 +118,25 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
   // Media & Device State
   const [micEnabled, setMicEnabled] = useState<boolean>(true);
   const [cameraEnabled, setCameraEnabled] = useState<boolean>(true);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [hasMultipleCameras, setHasMultipleCameras] = useState<boolean>(false);
+  const [isSwitchingCamera, setIsSwitchingCamera] = useState<boolean>(false);
   const [hasCameraPermission, setHasCameraPermission] = useState<boolean | null>(null);
   const [hasMicPermission, setHasMicPermission] = useState<boolean | null>(null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
 
   // WebRTC Connection State
-  const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'reconnecting'>('disconnected');
+  const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'failed'>('disconnected');
+  const [iceServersConfig, setIceServersConfig] = useState<RTCConfiguration>(DEFAULT_ICE_SERVERS);
+  const [hasTurnRelay, setHasTurnRelay] = useState<boolean>(false);
+  const [iceNotice, setIceNotice] = useState<string>('Standard Public STUN (NAT traversal)');
   const [callDuration, setCallDuration] = useState<number>(0);
   const [copiedRoomId, setCopiedRoomId] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [audioAutoplayBlocked, setAudioAutoplayBlocked] = useState<boolean>(false);
+
+  // Layout View Mode: 'stage' (Zoom-style main stage + PiP) vs 'grid' (side-by-side)
+  const [layoutMode, setLayoutMode] = useState<'stage' | 'grid'>('stage');
 
   // WebRTC & DOM Refs
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -67,8 +146,10 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
   const pollingIntervalRef = useRef<any>(null);
   const callTimerRef = useRef<any>(null);
   const iceCandidatesQueueRef = useRef<RTCIceCandidateInit[]>([]);
+  const isInitiatorRef = useRef<boolean>(false);
+  const activeRoomIdRef = useRef<string>('');
 
-  // Generate unique room ID on mount for patient
+  // 1. Generate unique room ID on mount for patient
   useEffect(() => {
     if (!roomId) {
       const randDigits = Math.floor(100000 + Math.random() * 900000);
@@ -76,47 +157,83 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
     }
   }, [roomId]);
 
-  // Clean up media tracks and WebRTC on unmount
+  // 2. Fetch ICE Server configuration from backend (Public STUN + any configured TURN)
   useEffect(() => {
-    return () => {
-      cleanupCall();
+    const fetchIceConfig = async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/consultation/ice_config`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.iceServers && Array.isArray(data.iceServers)) {
+            setIceServersConfig({ iceServers: data.iceServers, iceCandidatePoolSize: 10 });
+          }
+          if (typeof data.hasTurn === 'boolean') {
+            setHasTurnRelay(data.hasTurn);
+          }
+          if (data.notice) {
+            setIceNotice(data.notice);
+          }
+        }
+      } catch {
+        // Fallback to DEFAULT_ICE_SERVERS
+      }
     };
+    fetchIceConfig();
   }, []);
 
-  // Format call duration MM:SS
+  // 3. Detect multiple camera devices for camera switching
+  useEffect(() => {
+    const checkCameras = async () => {
+      try {
+        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          setHasMultipleCameras(videoInputs.length > 1);
+        }
+      } catch {
+        // Ignore device inspection error
+      }
+    };
+    checkCameras();
+  }, [hasCameraPermission]);
+
+  // 4. Format call duration MM:SS
   const formatDuration = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Copy Room ID to Clipboard
-  const handleCopyRoomId = () => {
+  // 5. Copy Room ID to Clipboard
+  const handleCopyRoomId = async () => {
     const code = roomId || inputRoomId;
     if (!code) return;
-    navigator.clipboard.writeText(code);
-    setCopiedRoomId(true);
-    setTimeout(() => setCopiedRoomId(false), 2500);
+    const ok = await copyToClipboard(code);
+    if (ok) {
+      setCopiedRoomId(true);
+      setTimeout(() => setCopiedRoomId(false), 2500);
+    }
   };
 
   // ============================================================================
   // MEDIA DEVICE & PERMISSION HANDLING
   // ============================================================================
-  const requestMediaPermissions = async (): Promise<MediaStream | null> => {
+  const requestMediaPermissions = async (requestedFacingMode: 'user' | 'environment' = facingMode): Promise<MediaStream | null> => {
     setPermissionError(null);
     setErrorMessage(null);
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setPermissionError('WebRTC media capture is not supported in this browser environment.');
+      setPermissionError('WebRTC camera and microphone capture is not supported in this browser environment.');
       return null;
     }
 
     try {
+      // Attempt with ideal resolution and selected facing mode
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          facingMode: 'user',
+          facingMode: requestedFacingMode,
+          width: { ideal: 1280, max: 1920 },
+          height: { ideal: 720, max: 1080 },
         },
         audio: {
           echoCancellation: true,
@@ -136,21 +253,38 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
       return stream;
     } catch (err: any) {
-      console.warn('[WebRTC] Media permission error:', err);
-      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-        setPermissionError('Camera and Microphone permission was denied. Please allow camera and mic access in your browser address bar.');
-      } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
-        setPermissionError('No camera or microphone hardware found on this device.');
-      } else {
-        setPermissionError(`Failed to access media devices: ${err.message || 'Unknown error'}`);
+      // Fallback: retry with basic constraints if resolution/constraints failed
+      if (err?.name === 'OverconstrainedError') {
+        try {
+          const fallbackStream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: true,
+          });
+          setHasCameraPermission(true);
+          setHasMicPermission(true);
+          localStreamRef.current = fallbackStream;
+          if (localVideoRef.current) {
+            localVideoRef.current.srcObject = fallbackStream;
+          }
+          return fallbackStream;
+        } catch (fbErr) {
+          const friendly = getFriendlyPermissionError(fbErr);
+          setPermissionError(friendly);
+          setHasCameraPermission(false);
+          setHasMicPermission(false);
+          return null;
+        }
       }
+
+      const friendly = getFriendlyPermissionError(err);
+      setPermissionError(friendly);
       setHasCameraPermission(false);
       setHasMicPermission(false);
       return null;
     }
   };
 
-  // Toggle Microphone
+  // Toggle Microphone Mute/Unmute
   const toggleMicrophone = () => {
     if (localStreamRef.current) {
       const audioTracks = localStreamRef.current.getAudioTracks();
@@ -162,7 +296,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
     }
   };
 
-  // Toggle Camera
+  // Toggle Camera Video ON/OFF
   const toggleCamera = () => {
     if (localStreamRef.current) {
       const videoTracks = localStreamRef.current.getVideoTracks();
@@ -174,20 +308,83 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
     }
   };
 
+  // Switch Camera (Front <-> Back on mobile or between multiple webcams)
+  const handleSwitchCamera = async () => {
+    if (isSwitchingCamera) return;
+    setIsSwitchingCamera(true);
+
+    const nextMode = facingMode === 'user' ? 'environment' : 'user';
+
+    try {
+      const newStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: nextMode },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false, // Keep current audio track unchanged
+      });
+
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (newVideoTrack && localStreamRef.current) {
+        const oldVideoTrack = localStreamRef.current.getVideoTracks()[0];
+        if (oldVideoTrack) {
+          localStreamRef.current.removeTrack(oldVideoTrack);
+          oldVideoTrack.stop();
+        }
+        localStreamRef.current.addTrack(newVideoTrack);
+        newVideoTrack.enabled = cameraEnabled;
+
+        // Replace track in active RTCPeerConnection without breaking call
+        if (peerConnectionRef.current) {
+          const senders = peerConnectionRef.current.getSenders();
+          const videoSender = senders.find((s) => s.track && s.track.kind === 'video');
+          if (videoSender) {
+            await videoSender.replaceTrack(newVideoTrack);
+          }
+        }
+
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = localStreamRef.current;
+        }
+
+        setFacingMode(nextMode);
+      }
+    } catch (err) {
+      console.warn('[CameraSwitch] Unable to switch facing mode:', err);
+    } finally {
+      setIsSwitchingCamera(false);
+    }
+  };
+
+  // Unlock mobile audio autoplay if blocked by browser policy
+  const handleUnlockAudio = () => {
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.play().then(() => {
+        setAudioAutoplayBlocked(false);
+      }).catch((e) => {
+        console.warn('[AudioUnlock] User gesture play error:', e);
+      });
+    }
+  };
+
   // ============================================================================
   // WEBRTC SIGNALING & PEER CONNECTION
   // ============================================================================
   const createPeerConnection = (stream: MediaStream, targetRoomId: string): RTCPeerConnection => {
+    // Close existing connection if any
     if (peerConnectionRef.current) {
       try {
         peerConnectionRef.current.close();
       } catch {
         // ignore
       }
+      peerConnectionRef.current = null;
     }
 
-    const pc = new RTCPeerConnection(ICE_SERVERS);
+    const pc = new RTCPeerConnection(iceServersConfig);
     peerConnectionRef.current = pc;
+    activeRoomIdRef.current = targetRoomId;
 
     // Add local tracks to WebRTC peer connection
     stream.getTracks().forEach((track) => {
@@ -196,8 +393,8 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
     // Send local ICE candidates to backend signaling queue
     pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        fetch('http://localhost:5000/api/consultation/signal', {
+      if (event.candidate && targetRoomId) {
+        fetch(`${API_BASE_URL}/api/consultation/signal`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -206,32 +403,44 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
             type: 'ice-candidate',
             payload: event.candidate.toJSON(),
           }),
-        }).catch(() => {});
+        }).catch((e) => console.warn('[WebRTC] ICE candidate dispatch failed:', e));
       }
     };
 
     // Receive remote tracks from peer
     pc.ontrack = (event) => {
       if (event.streams && event.streams[0]) {
+        const remoteStream = event.streams[0];
         if (remoteVideoRef.current) {
-          remoteVideoRef.current.srcObject = event.streams[0];
+          remoteVideoRef.current.srcObject = remoteStream;
+          const playPromise = remoteVideoRef.current.play();
+          if (playPromise !== undefined) {
+            playPromise.catch((err) => {
+              console.warn('[WebRTC] Autoplay restricted by browser policy:', err);
+              setAudioAutoplayBlocked(true);
+            });
+          }
         }
       }
     };
 
-    // Connection state listeners
+    // Monitor Connection State
     pc.onconnectionstatechange = () => {
-      switch (pc.connectionState) {
+      const state = pc.connectionState;
+      switch (state) {
         case 'connected':
           setConnectionStatus('connected');
           setSessionState('in_call');
+          setAudioAutoplayBlocked(false);
           break;
         case 'connecting':
           setConnectionStatus('connecting');
           break;
         case 'disconnected':
-        case 'failed':
           setConnectionStatus('reconnecting');
+          break;
+        case 'failed':
+          setConnectionStatus('failed');
           break;
         case 'closed':
           setConnectionStatus('disconnected');
@@ -239,16 +448,45 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       }
     };
 
+    // Monitor ICE Connection State
+    pc.oniceconnectionstatechange = () => {
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        setConnectionStatus('connected');
+        setSessionState('in_call');
+      } else if (iceState === 'disconnected') {
+        setConnectionStatus('reconnecting');
+      } else if (iceState === 'failed') {
+        setConnectionStatus('failed');
+      }
+    };
+
     return pc;
+  };
+
+  // Helper to drain queued ICE candidates safely
+  const drainQueuedIceCandidates = async (pc: RTCPeerConnection) => {
+    while (iceCandidatesQueueRef.current.length > 0) {
+      const cand = iceCandidatesQueueRef.current.shift();
+      if (cand) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        } catch (e) {
+          console.warn('[WebRTC] Error adding queued ICE candidate:', e);
+        }
+      }
+    }
   };
 
   // Start Signaling Polling Loop
   const startSignalingPolling = useCallback((activeRoomId: string) => {
-    if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+    }
 
     pollingIntervalRef.current = setInterval(async () => {
       try {
-        const res = await fetch(`http://localhost:5000/api/consultation/poll?room_id=${activeRoomId}&role=${currentRole}`);
+        const res = await fetch(`${API_BASE_URL}/api/consultation/poll?room_id=${activeRoomId}&role=${currentRole}`);
         if (!res.ok) return;
 
         const data = await res.json();
@@ -263,74 +501,76 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
         for (const msg of messages) {
           if (msg.type === 'peer_joined') {
-            // Peer joined! If we are the patient (initiator), create and send SDP offer
-            if (currentRole === 'patient' && pc && pc.signalingState === 'stable') {
-              const offer = await pc.createOffer({
-                offerToReceiveAudio: true,
-                offerToReceiveVideo: true,
-              });
-              await pc.setLocalDescription(offer);
+            // Patient (initiator) creates and sends offer when Doctor joins
+            if (isInitiatorRef.current && pc && pc.signalingState === 'stable') {
+              try {
+                const offer = await pc.createOffer({
+                  offerToReceiveAudio: true,
+                  offerToReceiveVideo: true,
+                });
+                await pc.setLocalDescription(offer);
 
-              await fetch('http://localhost:5000/api/consultation/signal', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  room_id: activeRoomId,
-                  sender_role: currentRole,
-                  type: 'offer',
-                  payload: { type: offer.type, sdp: offer.sdp },
-                }),
-              });
+                await fetch(`${API_BASE_URL}/api/consultation/signal`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    room_id: activeRoomId,
+                    sender_role: currentRole,
+                    type: 'offer',
+                    payload: { type: offer.type, sdp: offer.sdp },
+                  }),
+                });
+              } catch (offerErr) {
+                console.warn('[WebRTC] Create offer error:', offerErr);
+              }
             }
           } else if (msg.type === 'offer') {
-            // Receiver (Doctor) gets offer -> setRemoteDescription, create answer, setLocalDescription
+            // Doctor receives offer -> setRemoteDescription, drain candidates, create answer, setLocalDescription
             if (pc) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
+              try {
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
+                await drainQueuedIceCandidates(pc);
 
-              // Process any queued ICE candidates
-              while (iceCandidatesQueueRef.current.length > 0) {
-                const cand = iceCandidatesQueueRef.current.shift();
-                if (cand) await pc.addIceCandidate(new RTCIceCandidate(cand));
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+
+                await fetch(`${API_BASE_URL}/api/consultation/signal`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    room_id: activeRoomId,
+                    sender_role: currentRole,
+                    type: 'answer',
+                    payload: { type: answer.type, sdp: answer.sdp },
+                  }),
+                });
+              } catch (ansErr) {
+                console.warn('[WebRTC] Handle offer / create answer error:', ansErr);
               }
-
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
-
-              await fetch('http://localhost:5000/api/consultation/signal', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  room_id: activeRoomId,
-                  sender_role: currentRole,
-                  type: 'answer',
-                  payload: { type: answer.type, sdp: answer.sdp },
-                }),
-              });
             }
           } else if (msg.type === 'answer') {
-            // Initiator (Patient) receives answer -> setRemoteDescription
+            // Patient receives answer -> setRemoteDescription, drain candidates
             if (pc && pc.signalingState === 'have-local-offer') {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
-
-              // Process queued candidates
-              while (iceCandidatesQueueRef.current.length > 0) {
-                const cand = iceCandidatesQueueRef.current.shift();
-                if (cand) await pc.addIceCandidate(new RTCIceCandidate(cand));
+              try {
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
+                await drainQueuedIceCandidates(pc);
+              } catch (remoteDescErr) {
+                console.warn('[WebRTC] Set remote answer error:', remoteDescErr);
               }
             }
           } else if (msg.type === 'ice-candidate') {
-            // Remote ICE candidate received
+            // ICE candidate received
             if (pc && pc.remoteDescription && pc.remoteDescription.type) {
               try {
                 await pc.addIceCandidate(new RTCIceCandidate(msg.payload));
               } catch (e) {
-                console.warn('[WebRTC] Error adding ICE candidate:', e);
+                console.warn('[WebRTC] Add ICE candidate error:', e);
               }
             } else {
               iceCandidatesQueueRef.current.push(msg.payload);
             }
           } else if (msg.type === 'peer_left' || msg.type === 'end_call') {
-            setErrorMessage(`${peerName} has ended the consultation.`);
+            setErrorMessage(`${peerName || 'Remote participant'} has ended the consultation.`);
             cleanupCall();
             setSessionState('ended');
           }
@@ -338,7 +578,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       } catch (err) {
         console.warn('[Signaling] Poll error:', err);
       }
-    }, 800);
+    }, 750);
   }, [currentRole, peerName]);
 
   // ============================================================================
@@ -357,10 +597,11 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
     const activeRoom = roomId || `RECOVERAI-${Math.floor(100000 + Math.random() * 900000)}`;
     setRoomId(activeRoom);
+    isInitiatorRef.current = true;
 
     // 2. Register room in backend
     try {
-      await fetch('http://localhost:5000/api/consultation/create', {
+      await fetch(`${API_BASE_URL}/api/consultation/create`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -398,9 +639,9 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
     // 1. Check if room exists
     try {
-      const roomCheck = await fetch(`http://localhost:5000/api/consultation/room/${targetRoom}`);
+      const roomCheck = await fetch(`${API_BASE_URL}/api/consultation/room/${targetRoom}`);
       if (!roomCheck.ok) {
-        setErrorMessage(`Consultation Room '${targetRoom}' not found. Verify the code with the patient.`);
+        setErrorMessage(`Consultation Room '${targetRoom}' not found. Please verify the code with the patient.`);
         return;
       }
     } catch {
@@ -414,9 +655,12 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       return;
     }
 
+    isInitiatorRef.current = false;
+    setRoomId(targetRoom);
+
     // 3. Join consultation room in backend
     try {
-      await fetch('http://localhost:5000/api/consultation/join', {
+      await fetch(`${API_BASE_URL}/api/consultation/join`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -429,8 +673,6 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       // Offline fallback
     }
 
-    setRoomId(targetRoom);
-
     // 4. Create WebRTC Peer Connection
     createPeerConnection(stream, targetRoom);
 
@@ -440,6 +682,26 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
     // 6. Move into connecting / in_call state
     setSessionState('in_call');
     setConnectionStatus('connecting');
+  };
+
+  // Retry / Reconnect WebRTC connection safely
+  const handleRetryConnection = async () => {
+    const activeRoom = roomId || inputRoomId;
+    if (!activeRoom) return;
+
+    setConnectionStatus('connecting');
+    setErrorMessage(null);
+
+    if (localStreamRef.current) {
+      createPeerConnection(localStreamRef.current, activeRoom);
+      startSignalingPolling(activeRoom);
+    } else {
+      const stream = await requestMediaPermissions();
+      if (stream) {
+        createPeerConnection(stream, activeRoom);
+        startSignalingPolling(activeRoom);
+      }
+    }
   };
 
   // ============================================================================
@@ -459,7 +721,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
   }, [sessionState, connectionStatus]);
 
   // Clean up all tracks and WebRTC resources
-  const cleanupCall = () => {
+  const cleanupCall = useCallback(() => {
     // 1. Stop all media tracks to turn off camera & mic hardware lights
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
@@ -497,14 +759,16 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
     }
 
     iceCandidatesQueueRef.current = [];
-  };
+    isInitiatorRef.current = false;
+    activeRoomIdRef.current = '';
+  }, []);
 
   // End Call Handler
   const handleEndCall = async () => {
     const activeRoom = roomId || inputRoomId;
     if (activeRoom) {
       try {
-        await fetch('http://localhost:5000/api/consultation/leave', {
+        await fetch(`${API_BASE_URL}/api/consultation/leave`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -532,62 +796,115 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
     setConnectionStatus('disconnected');
     setPermissionError(null);
     setErrorMessage(null);
+    setAudioAutoplayBlocked(false);
   };
 
-  // Ensure local video attaches when video element mounts in call or waiting state
+  // Attach local video stream when video element mounts in call or waiting state
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
     }
-  }, [sessionState, cameraEnabled]);
+  }, [sessionState, cameraEnabled, layoutMode]);
+
+  // Clean up on component unmount and page leave / refresh
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (sessionState === 'in_call' || sessionState === 'waiting') {
+        const activeRoom = roomId || inputRoomId;
+        if (activeRoom && typeof navigator !== 'undefined' && navigator.sendBeacon) {
+          navigator.sendBeacon(
+            `${API_BASE_URL}/api/consultation/leave`,
+            new Blob([JSON.stringify({ room_id: activeRoom, role: currentRole })], { type: 'application/json' })
+          );
+        }
+        cleanupCall();
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handleBeforeUnload);
+
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handleBeforeUnload);
+      cleanupCall();
+    };
+  }, [sessionState, roomId, inputRoomId, currentRole, cleanupCall]);
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6 animate-fadeIn pb-12">
+    <div className="max-w-6xl mx-auto space-y-6 animate-fadeIn pb-16 px-2 sm:px-4">
       
       {/* HEADER CARD */}
-      <div className="bg-gradient-to-r from-slate-900 via-teal-950 to-slate-900 p-6 sm:p-8 rounded-3xl text-white shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-6 border border-slate-800">
+      <div className="bg-gradient-to-r from-slate-900 via-teal-950 to-slate-900 p-5 sm:p-7 rounded-3xl text-white shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-5 border border-slate-800">
         <div className="space-y-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="px-3 py-1 bg-teal-500/20 text-teal-300 border border-teal-500/30 rounded-full text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5">
               <Sparkles className="w-3.5 h-3.5" />
               <span>Real-Time WebRTC Telehealth</span>
             </span>
             <span className="px-3 py-1 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-full text-xs font-bold flex items-center gap-1.5">
               <Lock className="w-3.5 h-3.5" />
-              <span>Zero Recording Privacy</span>
+              <span>Zero Video Recording</span>
             </span>
+            {hasTurnRelay ? (
+              <span className="px-2.5 py-0.5 bg-blue-500/20 text-blue-300 border border-blue-500/30 rounded-full text-[11px] font-semibold flex items-center gap-1">
+                <CheckCircle2 className="w-3 h-3 text-blue-400" />
+                <span>TURN Active</span>
+              </span>
+            ) : (
+              <span className="px-2.5 py-0.5 bg-slate-700/60 text-slate-300 rounded-full text-[11px] font-medium flex items-center gap-1" title={iceNotice}>
+                <Info className="w-3 h-3 text-slate-400" />
+                <span>STUN Relay</span>
+              </span>
+            )}
           </div>
-          <h1 className="text-2xl sm:text-3xl font-black tracking-tight flex items-center gap-2">
-            <span>👨‍⚕️ Doctor Consultation</span>
-            <span className="text-xs font-bold text-teal-400 bg-teal-900/60 px-2.5 py-0.5 rounded-full uppercase">
+          <h1 className="text-2xl sm:text-3xl font-black tracking-tight flex items-center gap-2.5">
+            <span>👨‍⚕️ Doctor Video Consultation</span>
+            <span className="text-xs font-bold text-teal-400 bg-teal-900/60 px-2.5 py-0.5 rounded-full uppercase border border-teal-500/30">
               {currentRole === 'doctor' ? 'Doctor Desk' : 'Patient View'}
             </span>
           </h1>
           <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
-            Direct, secure, peer-to-peer audio/video follow-up between patient and doctor. 
-            All streams are transmitted purely in real-time with zero cloud recording or video storage.
+            Direct, encrypted, peer-to-peer 1-to-1 video follow-up between patient and doctor. 
+            All streams flow purely in memory with zero cloud recording, keeping your medical privacy 100% secure.
           </p>
         </div>
 
         {sessionState === 'in_call' && (
-          <div className="flex items-center gap-3 bg-slate-800/80 px-4 py-2.5 rounded-2xl border border-slate-700 shrink-0">
+          <div className="flex items-center gap-3 bg-slate-800/90 px-4 py-2.5 rounded-2xl border border-slate-700 shrink-0">
             <Radio className="w-4 h-4 text-emerald-400 animate-pulse" />
             <div className="text-right">
-              <div className="text-[10px] text-slate-400 uppercase font-bold">Call Duration</div>
+              <div className="text-[10px] text-slate-400 uppercase font-bold">Consultation Time</div>
               <div className="text-sm font-mono font-black text-white">{formatDuration(callDuration)}</div>
             </div>
           </div>
         )}
       </div>
 
+      {/* AUTOPLAY UNLOCK NOTIFICATION (MOBILE SAFARI / CHROME) */}
+      {audioAutoplayBlocked && sessionState === 'in_call' && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 text-amber-900 rounded-2xl flex items-center justify-between gap-3 text-xs font-semibold animate-bounce shadow-md">
+          <div className="flex items-center gap-2">
+            <VolumeX className="w-5 h-5 text-amber-600 shrink-0" />
+            <span>Audio autoplay is blocked by your browser. Tap here to unmute and enable audio.</span>
+          </div>
+          <button
+            onClick={handleUnlockAudio}
+            className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs uppercase cursor-pointer"
+          >
+            Enable Audio
+          </button>
+        </div>
+      )}
+
       {/* ERROR / PERMISSION BANNER */}
       {(permissionError || errorMessage) && (
-        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl flex items-start justify-between gap-3 text-xs font-semibold animate-fadeIn">
+        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl flex items-start justify-between gap-3 text-xs font-semibold animate-fadeIn shadow-sm">
           <div className="flex items-start gap-2.5">
             <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
             <div>
               <div className="font-bold text-rose-900 mb-0.5">Consultation Notice</div>
-              <div>{permissionError || errorMessage}</div>
+              <div className="leading-relaxed">{permissionError || errorMessage}</div>
             </div>
           </div>
           <button
@@ -595,7 +912,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
               setPermissionError(null);
               setErrorMessage(null);
             }}
-            className="text-rose-600 hover:text-rose-950 font-bold p-1"
+            className="text-rose-600 hover:text-rose-950 font-bold p-1 cursor-pointer"
           >
             ✕
           </button>
@@ -614,26 +931,26 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
               <div className="text-[11px] font-bold text-teal-600 uppercase tracking-wider mb-1">
                 {currentRole === 'doctor' ? 'Clinical Telehealth Desk' : 'Patient Recovery Portal'}
               </div>
-              <h2 className="text-xl font-black text-slate-900">
-                {currentRole === 'doctor' ? 'Connect with Patient' : 'Start Consultation with Doctor'}
+              <h2 className="text-xl sm:text-2xl font-black text-slate-900">
+                {currentRole === 'doctor' ? 'Start Patient Consultation' : 'Connect with Your Doctor'}
               </h2>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Connect directly with your clinician for post-operative recovery reviews, wound assessment, or medication adjustments.
+                Connect directly for post-operative recovery reviews, wound assessments, range-of-motion guidance, or prescription updates.
               </p>
             </div>
 
             {/* Room ID Display Box */}
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
+            <div className="p-4 sm:p-5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                Generated Consultation Room ID
+                Your Consultation Room ID
               </span>
               <div className="flex items-center justify-between gap-3">
-                <div className="font-mono text-lg font-black text-slate-900 tracking-wider">
+                <div className="font-mono text-base sm:text-lg font-black text-slate-900 tracking-wider">
                   {roomId}
                 </div>
                 <button
                   onClick={handleCopyRoomId}
-                  className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
                   title="Copy Room ID"
                 >
                   {copiedRoomId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5 text-slate-500" />}
@@ -641,7 +958,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
                 </button>
               </div>
               <p className="text-[11px] text-slate-400">
-                Share this Room ID with your {currentRole === 'doctor' ? 'patient' : 'doctor'} so they can join the session.
+                Share this Room ID with the other participant so they can enter the consultation.
               </p>
             </div>
 
@@ -659,23 +976,13 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
             {/* Action Buttons */}
             <div className="pt-2 flex flex-col sm:flex-row gap-3">
-              {currentRole === 'patient' ? (
-                <button
-                  onClick={handleStartPatientConsultation}
-                  className="flex-1 py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-extrabold text-xs uppercase tracking-wider rounded-2xl transition-all shadow-md shadow-teal-600/20 flex items-center justify-center gap-2 cursor-pointer active:scale-98"
-                >
-                  <Video className="w-4 h-4" />
-                  <span>Start Doctor Consultation</span>
-                </button>
-              ) : (
-                <button
-                  onClick={handleStartPatientConsultation}
-                  className="flex-1 py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-extrabold text-xs uppercase tracking-wider rounded-2xl transition-all shadow-md shadow-teal-600/20 flex items-center justify-center gap-2 cursor-pointer active:scale-98"
-                >
-                  <Video className="w-4 h-4" />
-                  <span>Host New Consultation</span>
-                </button>
-              )}
+              <button
+                onClick={handleStartPatientConsultation}
+                className="flex-1 py-3.5 bg-teal-600 hover:bg-teal-700 text-white font-extrabold text-xs uppercase tracking-wider rounded-2xl transition-all shadow-md shadow-teal-600/20 flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+              >
+                <Video className="w-4 h-4" />
+                <span>{currentRole === 'doctor' ? 'Host Consultation Session' : 'Start Doctor Video Call'}</span>
+              </button>
             </div>
           </div>
 
@@ -686,13 +993,13 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
             <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-xs space-y-4">
               <div className="flex items-center gap-2 text-slate-900 font-extrabold text-sm">
                 <Stethoscope className="w-4 h-4 text-teal-600" />
-                <span>Join with Existing Room ID</span>
+                <span>Join with Consultation ID</span>
               </div>
-              <p className="text-xs text-slate-500">
-                If the {currentRole === 'doctor' ? 'patient' : 'doctor'} already provided a Consultation ID, paste it below to enter.
+              <p className="text-xs text-slate-500 leading-relaxed">
+                If the {currentRole === 'doctor' ? 'patient' : 'doctor'} has already created a Consultation Room, enter their Room ID below to join.
               </p>
 
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <input
                   type="text"
                   value={inputRoomId}
@@ -713,16 +1020,16 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
             </div>
 
             {/* Privacy & Safety Guarantee */}
-            <div className="p-5 bg-gradient-to-br from-teal-50 to-emerald-50 border border-teal-200 rounded-3xl space-y-2.5">
+            <div className="p-5 bg-gradient-to-br from-teal-50 to-emerald-50 border border-teal-200 rounded-3xl space-y-2.5 shadow-xs">
               <div className="flex items-center gap-2 text-teal-900 font-bold text-xs">
                 <ShieldCheck className="w-4 h-4 text-teal-600" />
-                <span>Privacy & Telehealth Architecture</span>
+                <span>Zero-Storage Medical Privacy Guarantee</span>
               </div>
               <ul className="text-[11px] text-teal-800 space-y-1.5 leading-relaxed list-disc list-inside">
-                <li>Real-time peer-to-peer WebRTC connection.</li>
-                <li>Zero audio or video stored on disk or server.</li>
-                <li>Camera and microphone are only activated upon your explicit consent.</li>
-                <li>Independent of emergency alarm and camera monitoring.</li>
+                <li>Strictly real-time WebRTC peer-to-peer media streaming.</li>
+                <li>0 bytes of audio, video, or consultation frames saved to server.</li>
+                <li>Camera and microphone are only accessed upon your explicit approval.</li>
+                <li>Completely independent from AI Camera Guard monitoring.</li>
               </ul>
             </div>
 
@@ -735,19 +1042,19 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       {/* 2. PERMISSION CHECK SCREEN */}
       {/* ========================================================================= */}
       {sessionState === 'permission_check' && (
-        <div className="bg-white rounded-3xl p-8 border border-slate-200 shadow-xs max-w-xl mx-auto text-center space-y-6 animate-fadeIn">
-          <div className="w-14 h-14 bg-amber-50 text-amber-600 rounded-2xl flex items-center justify-center mx-auto border border-amber-200">
+        <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-xs max-w-xl mx-auto text-center space-y-6 animate-fadeIn">
+          <div className="w-14 h-14 bg-teal-50 text-teal-600 rounded-2xl flex items-center justify-center mx-auto border border-teal-200">
             <Video className="w-7 h-7" />
           </div>
 
           <div className="space-y-2">
-            <h2 className="text-xl font-black text-slate-900">Device Permissions Required</h2>
+            <h2 className="text-xl font-black text-slate-900">Camera & Microphone Access Required</h2>
             <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-              To start the video consultation, please grant your browser permission to access your camera and microphone.
+              To start your 1-to-1 video consultation, please allow your browser permission to access your camera and microphone.
             </p>
           </div>
 
-          <div className="p-4 bg-slate-50 rounded-2xl text-xs text-slate-600 space-y-2 text-left">
+          <div className="p-4 bg-slate-50 rounded-2xl text-xs text-slate-600 space-y-2.5 text-left border border-slate-100">
             <div className="flex items-center justify-between">
               <span className="font-semibold">Camera Access</span>
               <span className={`font-bold ${hasCameraPermission ? 'text-emerald-600' : 'text-amber-600'}`}>
@@ -783,7 +1090,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       {/* 3. WAITING FOR PEER TO JOIN SCREEN */}
       {/* ========================================================================= */}
       {sessionState === 'waiting' && (
-        <div className="bg-white rounded-3xl p-8 border border-slate-200 shadow-xs max-w-2xl mx-auto space-y-6 text-center animate-fadeIn">
+        <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-xs max-w-2xl mx-auto space-y-6 text-center animate-fadeIn">
           
           <div className="w-16 h-16 bg-teal-50 border border-teal-200 rounded-3xl flex items-center justify-center mx-auto text-teal-600">
             <RefreshCw className="w-8 h-8 animate-spin text-teal-600" />
@@ -791,33 +1098,33 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
           <div className="space-y-2">
             <span className="text-xs font-bold text-teal-600 uppercase tracking-wider">
-              Session Initialized
+              Consultation Room Active
             </span>
             <h2 className="text-2xl font-black text-slate-900">
-              Waiting for {currentRole === 'patient' ? 'doctor' : 'patient'} to join...
+              Waiting for {currentRole === 'patient' ? 'Doctor' : 'Patient'} to join...
             </h2>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
-              Please share the Consultation Room ID with the doctor. Once they join, the video connection will establish automatically.
+            <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+              Share your Room ID with your {currentRole === 'patient' ? 'doctor' : 'patient'}. As soon as they enter the code, the video call connects automatically.
             </p>
           </div>
 
           {/* Room ID Banner */}
-          <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl max-w-sm mx-auto flex items-center justify-between gap-3">
+          <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl max-w-sm mx-auto flex items-center justify-between gap-3 shadow-xs">
             <div className="text-left">
               <span className="text-[10px] text-slate-400 font-bold uppercase block">Room ID</span>
               <span className="font-mono text-base font-black text-slate-900">{roomId}</span>
             </div>
             <button
               onClick={handleCopyRoomId}
-              className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs"
             >
               {copiedRoomId ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copiedRoomId ? 'Copied' : 'Copy'}</span>
             </button>
           </div>
 
-          {/* Local Camera Self-Preview */}
-          <div className="relative w-64 h-44 mx-auto rounded-2xl overflow-hidden bg-slate-950 border border-slate-200 shadow-sm">
+          {/* Local Camera Self-Preview in Waiting Room */}
+          <div className="relative w-64 h-44 mx-auto rounded-2xl overflow-hidden bg-slate-950 border border-slate-200 shadow-md">
             <video
               ref={localVideoRef}
               autoPlay
@@ -826,7 +1133,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
               className={`w-full h-full object-cover ${!cameraEnabled ? 'hidden' : ''}`}
             />
             {!cameraEnabled && (
-              <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 text-xs">
+              <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 text-xs bg-slate-900">
                 <VideoOff className="w-8 h-8 mb-1 opacity-50" />
                 <span>Camera Off</span>
               </div>
@@ -834,13 +1141,45 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
             <div className="absolute bottom-2 left-2 px-2 py-0.5 bg-slate-900/80 backdrop-blur-xs text-white text-[10px] font-bold rounded-md">
               Self Preview ({participantName})
             </div>
+
+            {/* Mobile Switch Camera Button in Preview */}
+            {hasMultipleCameras && (
+              <button
+                onClick={handleSwitchCamera}
+                disabled={isSwitchingCamera}
+                className="absolute top-2 right-2 p-1.5 bg-slate-900/80 hover:bg-slate-800 text-white rounded-lg text-xs font-bold transition-all cursor-pointer"
+                title="Switch Camera (Front/Back)"
+              >
+                <SwitchCamera className={`w-3.5 h-3.5 ${isSwitchingCamera ? 'animate-spin' : ''}`} />
+              </button>
+            )}
           </div>
 
-          {/* Cancel Button */}
-          <div className="pt-2">
+          {/* Waiting Controls */}
+          <div className="flex items-center justify-center gap-3 pt-2">
+            <button
+              onClick={toggleMicrophone}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                micEnabled ? 'bg-slate-100 hover:bg-slate-200 text-slate-700' : 'bg-rose-50 text-rose-700 border border-rose-200'
+              }`}
+            >
+              {micEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+              <span>{micEnabled ? 'Mic ON' : 'Muted'}</span>
+            </button>
+
+            <button
+              onClick={toggleCamera}
+              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                cameraEnabled ? 'bg-slate-100 hover:bg-slate-200 text-slate-700' : 'bg-rose-50 text-rose-700 border border-rose-200'
+              }`}
+            >
+              {cameraEnabled ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
+              <span>{cameraEnabled ? 'Camera ON' : 'Camera OFF'}</span>
+            </button>
+
             <button
               onClick={handleEndCall}
-              className="px-6 py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold rounded-xl text-xs transition-colors cursor-pointer"
+              className="px-5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold rounded-xl text-xs transition-colors cursor-pointer"
             >
               Cancel Session
             </button>
@@ -855,183 +1194,277 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       {sessionState === 'in_call' && (
         <div className="space-y-4 animate-fadeIn">
           
-          {/* Status Bar */}
-          <div className="bg-white px-5 py-3 rounded-2xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
+          {/* Top Consultation Status Bar */}
+          <div className="bg-white px-4 sm:px-5 py-3 rounded-2xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-2">
                 <span className={`w-3 h-3 rounded-full ${
                   connectionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' :
-                  connectionStatus === 'connecting' ? 'bg-amber-500 animate-ping' : 'bg-rose-500'
+                  connectionStatus === 'connecting' ? 'bg-amber-500 animate-ping' :
+                  connectionStatus === 'reconnecting' ? 'bg-orange-500 animate-pulse' : 'bg-rose-500'
                 }`} />
                 <span className="text-xs font-extrabold text-slate-900 capitalize">
-                  Status: {connectionStatus === 'connected' ? 'Connected 🟢' : connectionStatus === 'connecting' ? 'Establishing P2P WebRTC 🟡' : 'Reconnecting 🔴'}
+                  {connectionStatus === 'connected' ? 'Secure P2P Connected 🟢' :
+                   connectionStatus === 'connecting' ? 'Connecting WebRTC 🟡' :
+                   connectionStatus === 'reconnecting' ? 'Reconnecting 🟠' : 'Connection Failed 🔴'}
                 </span>
               </div>
-              <span className="text-slate-300">|</span>
-              <span className="text-xs font-mono font-bold text-slate-600">Room: {roomId}</span>
+              <span className="text-slate-300 hidden sm:inline">|</span>
+              <span className="text-xs font-mono font-bold text-slate-600 hidden sm:inline">Room: {roomId}</span>
             </div>
 
             <div className="flex items-center gap-2">
+              {/* Layout Switcher: Zoom Stage vs Side-by-Side Grid */}
+              <button
+                onClick={() => setLayoutMode(layoutMode === 'stage' ? 'grid' : 'stage')}
+                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1 cursor-pointer transition-colors"
+                title={layoutMode === 'stage' ? 'Switch to Split Grid View' : 'Switch to Stage View'}
+              >
+                {layoutMode === 'stage' ? <LayoutGrid className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{layoutMode === 'stage' ? 'Grid View' : 'Stage View'}</span>
+              </button>
+
               <button
                 onClick={handleCopyRoomId}
-                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1 cursor-pointer"
+                className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1 cursor-pointer transition-colors"
+                title="Copy Room ID"
               >
-                {copiedRoomId ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                {copiedRoomId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{copiedRoomId ? 'Copied' : 'Share ID'}</span>
               </button>
-              <div className="text-xs font-bold text-slate-700 flex items-center gap-1">
+
+              <div className="text-xs font-bold text-slate-700 flex items-center gap-1 pl-1">
                 <Clock className="w-3.5 h-3.5 text-teal-600" />
                 <span className="font-mono">{formatDuration(callDuration)}</span>
               </div>
             </div>
           </div>
 
-          {/* DUAL VIDEO GRID */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            
-            {/* TILE 1: DOCTOR VIDEO TILE */}
-            <div className="relative bg-slate-950 rounded-3xl overflow-hidden aspect-video border border-slate-800 shadow-lg flex flex-col justify-between p-4">
+          {/* Connection Recovery Banner if Disconnected/Failed */}
+          {connectionStatus === 'failed' && (
+            <div className="p-3 bg-rose-50 border border-rose-300 rounded-2xl flex items-center justify-between gap-3 text-xs font-semibold text-rose-900">
+              <span>WebRTC connection was interrupted. Check your network or retry.</span>
+              <button
+                onClick={handleRetryConnection}
+                className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold cursor-pointer transition-colors"
+              >
+                Retry Connection
+              </button>
+            </div>
+          )}
+
+          {/* ========================================================================= */}
+          {/* STAGE MODE (ZOOM-STYLE 1-TO-1: REMOTE LARGE STAGE + FLOATING PIP) */}
+          {/* ========================================================================= */}
+          {layoutMode === 'stage' && (
+            <div className="relative bg-slate-950 rounded-3xl overflow-hidden aspect-[4/3] sm:aspect-video border border-slate-800 shadow-2xl flex flex-col justify-between p-4 min-h-[380px] sm:min-h-[480px]">
               
-              {/* Doctor Video Stream */}
-              {currentRole === 'doctor' ? (
-                // If current user is doctor -> show local video stream in Doctor tile
-                <>
-                  <video
-                    ref={localVideoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className={`absolute inset-0 w-full h-full object-cover ${!cameraEnabled ? 'hidden' : ''}`}
-                  />
-                  {!cameraEnabled && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900">
-                      <div className="w-16 h-16 bg-slate-800 rounded-full flex items-center justify-center mb-2 text-teal-400 font-black text-xl">
-                        DR
-                      </div>
-                      <span className="text-xs font-bold">Camera Off</span>
+              {/* REMOTE STREAM (MAIN STAGE) */}
+              <video
+                ref={remoteVideoRef}
+                autoPlay
+                playsInline
+                className="absolute inset-0 w-full h-full object-cover"
+              />
+
+              {/* Waiting / Reconnecting Overlay on Remote Stage */}
+              {connectionStatus !== 'connected' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-300 bg-slate-950/85 z-10 space-y-3 p-6 text-center">
+                  <RefreshCw className="w-10 h-10 animate-spin text-teal-400" />
+                  <div className="space-y-1">
+                    <div className="text-sm font-bold text-white">
+                      Connecting with {peerName || (currentRole === 'doctor' ? 'Patient' : 'Dr. Vikramaditya Rao')}...
                     </div>
-                  )}
-                </>
-              ) : (
-                // If current user is patient -> show remote video stream in Doctor tile
-                <>
-                  <video
-                    ref={remoteVideoRef}
-                    autoPlay
-                    playsInline
-                    className="absolute inset-0 w-full h-full object-cover"
-                  />
-                  {connectionStatus !== 'connected' && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900/90 z-10 space-y-2">
-                      <RefreshCw className="w-8 h-8 animate-spin text-teal-400" />
-                      <span className="text-xs font-bold">Waiting for Doctor Stream...</span>
+                    <div className="text-xs text-slate-400 max-w-sm">
+                      Establishing direct peer-to-peer WebRTC stream. Video will start as soon as peer media handshake completes.
                     </div>
-                  )}
-                </>
+                  </div>
+                </div>
               )}
 
-              {/* Top Doctor Badge */}
+              {/* Top Remote Badge */}
               <div className="relative z-20 flex items-center justify-between">
-                <div className="flex items-center gap-2 px-3 py-1 bg-slate-900/80 backdrop-blur-md rounded-xl text-white text-xs font-bold border border-white/10">
-                  <Stethoscope className="w-3.5 h-3.5 text-teal-400" />
-                  <span>{currentRole === 'doctor' ? `${participantName} (You)` : peerName || 'Dr. Vikramaditya Rao'}</span>
+                <div className="flex items-center gap-2 px-3.5 py-1.5 bg-slate-900/80 backdrop-blur-md rounded-2xl text-white text-xs font-bold border border-white/10 shadow-md">
+                  {currentRole === 'doctor' ? (
+                    <User className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Stethoscope className="w-4 h-4 text-teal-400" />
+                  )}
+                  <span>{peerName || (currentRole === 'doctor' ? 'Patient' : 'Dr. Vikramaditya Rao')}</span>
                 </div>
-                {currentRole === 'doctor' && !micEnabled && (
-                  <div className="px-2.5 py-1 bg-rose-600/90 text-white text-[11px] font-bold rounded-xl flex items-center gap-1">
-                    <MicOff className="w-3 h-3" />
-                    <span>Microphone Off</span>
+
+                <div className="flex items-center gap-2">
+                  <span className="px-2.5 py-1 bg-black/60 backdrop-blur-md rounded-xl text-[11px] font-mono text-white/80 border border-white/10">
+                    {currentRole === 'doctor' ? 'Patient Feed' : 'Doctor Feed'}
+                  </span>
+                </div>
+              </div>
+
+              {/* FLOATING LOCAL PREVIEW (PICTURE-IN-PICTURE) */}
+              <div className="absolute bottom-4 right-4 z-30 w-32 h-24 sm:w-48 sm:h-36 rounded-2xl overflow-hidden bg-slate-900 border-2 border-teal-500/60 shadow-2xl transition-all">
+                <video
+                  ref={localVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className={`w-full h-full object-cover ${!cameraEnabled ? 'hidden' : ''}`}
+                />
+                {!cameraEnabled && (
+                  <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 bg-slate-900 text-[10px]">
+                    <VideoOff className="w-5 h-5 mb-1 text-slate-500" />
+                    <span>Camera Off</span>
                   </div>
+                )}
+                <div className="absolute bottom-1.5 left-1.5 px-2 py-0.5 bg-slate-900/85 backdrop-blur-xs text-white text-[10px] font-bold rounded-md flex items-center gap-1">
+                  <span>{participantName} (You)</span>
+                  {!micEnabled && <MicOff className="w-2.5 h-2.5 text-rose-400" />}
+                </div>
+
+                {hasMultipleCameras && (
+                  <button
+                    onClick={handleSwitchCamera}
+                    disabled={isSwitchingCamera}
+                    className="absolute top-1.5 right-1.5 p-1 bg-slate-900/80 hover:bg-slate-800 text-white rounded-md text-[10px] font-bold cursor-pointer"
+                    title="Switch Camera (Front/Back)"
+                  >
+                    <SwitchCamera className={`w-3 h-3 ${isSwitchingCamera ? 'animate-spin' : ''}`} />
+                  </button>
                 )}
               </div>
 
-              {/* Bottom Doctor Info */}
-              <div className="relative z-20 flex items-center justify-between text-[11px] text-white/80">
-                <span className="px-2 py-0.5 bg-black/60 backdrop-blur-xs rounded-md">
-                  Consulting Surgeon
-                </span>
-                <span className="px-2 py-0.5 bg-teal-500/30 text-teal-300 font-mono rounded-md">
-                  Doctor Video
-                </span>
-              </div>
             </div>
+          )}
 
-            {/* TILE 2: PATIENT VIDEO TILE */}
-            <div className="relative bg-slate-950 rounded-3xl overflow-hidden aspect-video border border-slate-800 shadow-lg flex flex-col justify-between p-4">
+          {/* ========================================================================= */}
+          {/* GRID MODE (SIDE-BY-SIDE TILES) */}
+          {/* ========================================================================= */}
+          {layoutMode === 'grid' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               
-              {/* Patient Video Stream */}
-              {currentRole === 'patient' ? (
-                // If current user is patient -> show local video in Patient tile
-                <>
-                  <video
-                    ref={localVideoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className={`absolute inset-0 w-full h-full object-cover ${!cameraEnabled ? 'hidden' : ''}`}
-                  />
-                  {!cameraEnabled && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900">
-                      <div className="w-16 h-16 bg-slate-800 rounded-full flex items-center justify-center mb-2 text-emerald-400 font-black text-xl">
-                        PT
+              {/* TILE 1: DOCTOR TILE */}
+              <div className="relative bg-slate-950 rounded-3xl overflow-hidden aspect-video border border-slate-800 shadow-lg flex flex-col justify-between p-4">
+                {currentRole === 'doctor' ? (
+                  <>
+                    <video
+                      ref={localVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className={`absolute inset-0 w-full h-full object-cover ${!cameraEnabled ? 'hidden' : ''}`}
+                    />
+                    {!cameraEnabled && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900">
+                        <div className="w-14 h-14 bg-slate-800 rounded-full flex items-center justify-center mb-2 text-teal-400 font-black text-lg">
+                          DR
+                        </div>
+                        <span className="text-xs font-bold">Camera Off</span>
                       </div>
-                      <span className="text-xs font-bold">Camera Off</span>
-                    </div>
-                  )}
-                </>
-              ) : (
-                // If current user is doctor -> show remote stream in Patient tile
-                <>
-                  <video
-                    ref={remoteVideoRef}
-                    autoPlay
-                    playsInline
-                    className="absolute inset-0 w-full h-full object-cover"
-                  />
-                  {connectionStatus !== 'connected' && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900/90 z-10 space-y-2">
-                      <RefreshCw className="w-8 h-8 animate-spin text-emerald-400" />
-                      <span className="text-xs font-bold">Waiting for Patient Stream...</span>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {/* Top Patient Badge */}
-              <div className="relative z-20 flex items-center justify-between">
-                <div className="flex items-center gap-2 px-3 py-1 bg-slate-900/80 backdrop-blur-md rounded-xl text-white text-xs font-bold border border-white/10">
-                  <User className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{currentRole === 'patient' ? `${participantName} (You)` : peerName || currentPatient?.name || 'Patient'}</span>
-                </div>
-                {currentRole === 'patient' && !micEnabled && (
-                  <div className="px-2.5 py-1 bg-rose-600/90 text-white text-[11px] font-bold rounded-xl flex items-center gap-1">
-                    <MicOff className="w-3 h-3" />
-                    <span>Microphone Off</span>
-                  </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <video
+                      ref={remoteVideoRef}
+                      autoPlay
+                      playsInline
+                      className="absolute inset-0 w-full h-full object-cover"
+                    />
+                    {connectionStatus !== 'connected' && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900/90 z-10 space-y-2">
+                        <RefreshCw className="w-8 h-8 animate-spin text-teal-400" />
+                        <span className="text-xs font-bold">Connecting Doctor Stream...</span>
+                      </div>
+                    )}
+                  </>
                 )}
+
+                <div className="relative z-20 flex items-center justify-between">
+                  <div className="flex items-center gap-2 px-3 py-1 bg-slate-900/80 backdrop-blur-md rounded-xl text-white text-xs font-bold border border-white/10">
+                    <Stethoscope className="w-3.5 h-3.5 text-teal-400" />
+                    <span>{currentRole === 'doctor' ? `${participantName} (You)` : peerName || 'Dr. Vikramaditya Rao'}</span>
+                  </div>
+                  {currentRole === 'doctor' && !micEnabled && (
+                    <div className="px-2.5 py-1 bg-rose-600/90 text-white text-[11px] font-bold rounded-xl flex items-center gap-1">
+                      <MicOff className="w-3 h-3" />
+                      <span>Muted</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="relative z-20 flex items-center justify-between text-[11px] text-white/80">
+                  <span className="px-2 py-0.5 bg-black/60 backdrop-blur-xs rounded-md">Doctor View</span>
+                  <span className="px-2 py-0.5 bg-teal-500/30 text-teal-300 font-mono rounded-md">Live Stream</span>
+                </div>
               </div>
 
-              {/* Bottom Patient Info */}
-              <div className="relative z-20 flex items-center justify-between text-[11px] text-white/80">
-                <span className="px-2 py-0.5 bg-black/60 backdrop-blur-xs rounded-md">
-                  {currentPatient?.surgeryType || 'Post-Op Knee'} • Day {currentPatient?.recoveryDay || 3}
-                </span>
-                <span className="px-2 py-0.5 bg-emerald-500/30 text-emerald-300 font-mono rounded-md">
-                  Patient Video
-                </span>
+              {/* TILE 2: PATIENT TILE */}
+              <div className="relative bg-slate-950 rounded-3xl overflow-hidden aspect-video border border-slate-800 shadow-lg flex flex-col justify-between p-4">
+                {currentRole === 'patient' ? (
+                  <>
+                    <video
+                      ref={localVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className={`absolute inset-0 w-full h-full object-cover ${!cameraEnabled ? 'hidden' : ''}`}
+                    />
+                    {!cameraEnabled && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900">
+                        <div className="w-14 h-14 bg-slate-800 rounded-full flex items-center justify-center mb-2 text-emerald-400 font-black text-lg">
+                          PT
+                        </div>
+                        <span className="text-xs font-bold">Camera Off</span>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <video
+                      ref={remoteVideoRef}
+                      autoPlay
+                      playsInline
+                      className="absolute inset-0 w-full h-full object-cover"
+                    />
+                    {connectionStatus !== 'connected' && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 bg-slate-900/90 z-10 space-y-2">
+                        <RefreshCw className="w-8 h-8 animate-spin text-emerald-400" />
+                        <span className="text-xs font-bold">Connecting Patient Stream...</span>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div className="relative z-20 flex items-center justify-between">
+                  <div className="flex items-center gap-2 px-3 py-1 bg-slate-900/80 backdrop-blur-md rounded-xl text-white text-xs font-bold border border-white/10">
+                    <User className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{currentRole === 'patient' ? `${participantName} (You)` : peerName || currentPatient?.name || 'Patient'}</span>
+                  </div>
+                  {currentRole === 'patient' && !micEnabled && (
+                    <div className="px-2.5 py-1 bg-rose-600/90 text-white text-[11px] font-bold rounded-xl flex items-center gap-1">
+                      <MicOff className="w-3 h-3" />
+                      <span>Muted</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="relative z-20 flex items-center justify-between text-[11px] text-white/80">
+                  <span className="px-2 py-0.5 bg-black/60 backdrop-blur-xs rounded-md">Patient View</span>
+                  <span className="px-2 py-0.5 bg-emerald-500/30 text-emerald-300 font-mono rounded-md">Live Stream</span>
+                </div>
               </div>
+
             </div>
-
-          </div>
+          )}
 
           {/* CALL CONTROLS BAR */}
-          <div className="bg-slate-900 text-white p-4 rounded-3xl shadow-xl flex flex-wrap items-center justify-between gap-4 border border-slate-800">
+          <div className="bg-slate-900 text-white p-3.5 sm:p-4 rounded-3xl shadow-xl flex flex-wrap items-center justify-between gap-3 border border-slate-800">
             
             {/* Left: Device Status */}
-            <div className="flex items-center gap-3">
+            <div className="hidden md:flex items-center gap-3">
               <div className="flex items-center gap-2 text-xs font-bold text-slate-300">
-                <span>Microphone:</span>
+                <span>Mic:</span>
                 <span className={micEnabled ? 'text-emerald-400 font-extrabold' : 'text-rose-400 font-extrabold'}>
-                  {micEnabled ? 'ON' : 'OFF (Muted)'}
+                  {micEnabled ? 'ON' : 'MUTED'}
                 </span>
               </div>
               <span className="text-slate-700">|</span>
@@ -1043,13 +1476,13 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
               </div>
             </div>
 
-            {/* Center Controls: Mic, Camera, End Call */}
-            <div className="flex items-center gap-3 mx-auto sm:mx-0">
+            {/* Center Controls: Mic, Camera, Switch Camera, End Call */}
+            <div className="flex items-center gap-2 sm:gap-3 mx-auto sm:mx-0">
               
               {/* Mic Toggle Button */}
               <button
                 onClick={toggleMicrophone}
-                className={`flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-extrabold transition-all cursor-pointer ${
+                className={`flex items-center gap-1.5 px-3.5 sm:px-4 py-2.5 rounded-2xl text-xs font-extrabold transition-all cursor-pointer ${
                   micEnabled
                     ? 'bg-slate-800 hover:bg-slate-700 text-white border border-slate-700'
                     : 'bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-600/30'
@@ -1063,7 +1496,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
               {/* Camera Toggle Button */}
               <button
                 onClick={toggleCamera}
-                className={`flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-extrabold transition-all cursor-pointer ${
+                className={`flex items-center gap-1.5 px-3.5 sm:px-4 py-2.5 rounded-2xl text-xs font-extrabold transition-all cursor-pointer ${
                   cameraEnabled
                     ? 'bg-slate-800 hover:bg-slate-700 text-white border border-slate-700'
                     : 'bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-600/30'
@@ -1074,10 +1507,23 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
                 <span>{cameraEnabled ? 'Camera ON' : 'Camera OFF'}</span>
               </button>
 
+              {/* Switch Camera Button (Mobile / multi-camera devices) */}
+              {hasMultipleCameras && (
+                <button
+                  onClick={handleSwitchCamera}
+                  disabled={isSwitchingCamera}
+                  className="flex items-center gap-1.5 px-3.5 sm:px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 rounded-2xl text-xs font-extrabold transition-all cursor-pointer"
+                  title="Switch Front / Back Camera"
+                >
+                  <SwitchCamera className={`w-4 h-4 ${isSwitchingCamera ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">Switch Camera</span>
+                </button>
+              )}
+
               {/* End Call Button */}
               <button
                 onClick={handleEndCall}
-                className="flex items-center gap-2 px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-xs uppercase tracking-wider rounded-2xl transition-all shadow-lg shadow-rose-600/30 active:scale-95 cursor-pointer"
+                className="flex items-center gap-1.5 px-4 sm:px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-black text-xs uppercase tracking-wider rounded-2xl transition-all shadow-lg shadow-rose-600/30 active:scale-95 cursor-pointer"
                 title="End Consultation"
               >
                 <PhoneOff className="w-4 h-4" />
@@ -1086,7 +1532,7 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
 
             </div>
 
-            {/* Right: Privacy Indicator */}
+            {/* Right: Zero Recording Badge */}
             <div className="hidden lg:flex items-center gap-1.5 text-[11px] text-teal-400 font-bold bg-teal-950/80 px-3 py-1.5 rounded-xl border border-teal-800/60">
               <ShieldCheck className="w-3.5 h-3.5 text-teal-400" />
               <span>Zero Video Recorded</span>
@@ -1101,22 +1547,22 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
       {/* 5. CALL ENDED SUMMARY SCREEN */}
       {/* ========================================================================= */}
       {sessionState === 'ended' && (
-        <div className="bg-white rounded-3xl p-8 border border-slate-200 shadow-xs max-w-lg mx-auto text-center space-y-6 animate-fadeIn">
+        <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-xs max-w-lg mx-auto text-center space-y-6 animate-fadeIn">
           
-          <div className="w-16 h-16 bg-slate-100 rounded-3xl flex items-center justify-center mx-auto text-slate-700">
+          <div className="w-16 h-16 bg-teal-50 rounded-3xl flex items-center justify-center mx-auto text-teal-600 border border-teal-200">
             <Check className="w-8 h-8 text-teal-600" />
           </div>
 
           <div className="space-y-2">
             <h2 className="text-2xl font-black text-slate-900">Consultation Completed</h2>
-            <p className="text-xs text-slate-500">
-              The video session has ended and all camera and audio streams have been completely disconnected and released.
+            <p className="text-xs text-slate-500 leading-relaxed">
+              The video session has ended and all camera and microphone hardware resources have been released safely.
             </p>
           </div>
 
-          <div className="p-4 bg-slate-50 rounded-2xl text-xs text-slate-600 space-y-2 text-left">
+          <div className="p-4 bg-slate-50 rounded-2xl text-xs text-slate-600 space-y-2.5 text-left border border-slate-100">
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Total Duration:</span>
+              <span className="text-slate-400">Total Call Duration:</span>
               <span className="font-mono font-bold text-slate-900">{formatDuration(callDuration)}</span>
             </div>
             <div className="flex items-center justify-between">
@@ -1124,8 +1570,8 @@ export const DoctorConsultationPage: React.FC<DoctorConsultationPageProps> = ({ 
               <span className="font-mono font-bold text-slate-900">{roomId}</span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Data Recording:</span>
-              <span className="font-bold text-emerald-600">None (0 MB Recorded)</span>
+              <span className="text-slate-400">Cloud Media Storage:</span>
+              <span className="font-bold text-emerald-600">0 MB Stored (100% Privacy)</span>
             </div>
           </div>
 

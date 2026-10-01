@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState } from 'react';
 import type { UserRole, PatientProfile, Medication, AlertItem, CheckupSubmission, ClinicalNote, TriageStatus } from '../types';
 import { mockPatients, mockMedications, mockAlerts, mockClinicalNotes, mockCheckupHistory } from '../data/mockData';
+import { API_BASE_URL } from '../config';
 
 interface AppContextType {
   role: UserRole;
@@ -75,7 +76,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     // Call backend API if running
-    fetch(`http://localhost:5000/api/alerts/${id}/acknowledge`, {
+    fetch(`${API_BASE_URL}/api/alerts/${id}/acknowledge`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'checking' }),
@@ -95,7 +96,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     // Call backend API if running
-    fetch(`http://localhost:5000/api/alerts/${id}/escalate`, {
+    fetch(`${API_BASE_URL}/api/alerts/${id}/escalate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason }),
@@ -114,7 +115,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       severity: 'critical',
       acknowledged: false,
       caregiverStatus: 'pending',
-      screenshotUrl: 'http://localhost:5000/static/screenshots/fall_P101_sample.jpg',
+      screenshotUrl: `${API_BASE_URL}/static/screenshots/fall_P101_sample.jpg`,
       ntfyStatus: 'delivered',
       type: 'fall',
     };
@@ -134,7 +135,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     // Trigger backend notification with screenshot if backend is running
-    fetch('http://localhost:5000/api/camera/simulate-fall', {
+    fetch(`${API_BASE_URL}/api/camera/simulate-fall`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
+import { API_BASE_URL } from '../../config';
 import {
   Bot,
   Send,
@@ -96,7 +97,7 @@ export const RecoveryAssistantModal: React.FC<RecoveryAssistantModalProps> = ({ 
     setIsLoading(true);
 
     try {
-      const res = await fetch('http://localhost:5000/api/assistant/chat', {
+      const res = await fetch(`${API_BASE_URL}/api/assistant/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

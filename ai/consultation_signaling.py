@@ -10,6 +10,7 @@ Zero Media Recording Guarantee:
 - No audio, video, or frame data touches or persists on the server.
 """
 
+import os
 import time
 import random
 import string
@@ -264,6 +265,34 @@ class ConsultationSignalingManager:
                 "has_doctor": bool(room["doctor"]),
                 "created_at": room["created_at"]
             }
+
+    def get_ice_servers_config(self) -> Dict[str, Any]:
+        """
+        Return standard public STUN servers and any environment-configured TURN servers.
+        Ensures production readiness without hardcoding private credentials.
+        """
+        ice_servers = [
+            {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]},
+            {"urls": ["stun:stun2.l.google.com:19302", "stun:stun.cloudflare.com:3478"]},
+        ]
+
+        turn_url = os.getenv("TURN_SERVER_URL", "").strip()
+        turn_username = os.getenv("TURN_USERNAME", "").strip()
+        turn_password = os.getenv("TURN_PASSWORD", os.getenv("TURN_CREDENTIAL", "")).strip()
+
+        has_turn = bool(turn_url and turn_username and turn_password)
+        if has_turn:
+            ice_servers.append({
+                "urls": [turn_url],
+                "username": turn_username,
+                "credential": turn_password
+            })
+
+        return {
+            "iceServers": ice_servers,
+            "hasTurn": has_turn,
+            "notice": "STUN active." if has_turn else "STUN active. TURN not configured in environment (standard public STUN enabled for NAT traversal)."
+        }
 
     def _cleanup_stale_rooms_unlocked(self):
         """Remove inactive rooms older than threshold (internal unlocked method)."""

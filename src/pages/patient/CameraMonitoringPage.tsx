@@ -16,15 +16,26 @@ import {
   Dumbbell,
   RotateCcw,
   Sparkles,
-  Bot
+  Bot,
+  Smartphone,
+  Laptop,
+  FlipHorizontal
 } from 'lucide-react';
 import { mockCameraEvents } from '../../data/mockData';
 import type { PhysioExerciseState } from '../../types';
+import { API_BASE_URL } from '../../config';
 
 
 export const CameraMonitoringPage: React.FC = () => {
   const { currentPatient, setAssistantModalOpen } = useApp();
   const [monitoringMode, setMonitoringMode] = useState<'live' | 'physio' | 'upload'>('live');
+
+  // Camera Source & Hardware Mode
+  const [cameraSource, setCameraSource] = useState<'laptop' | 'mobile'>('laptop');
+  const [mobileFacingMode, setMobileFacingMode] = useState<'user' | 'environment'>('environment');
+  const mobileVideoRef = useRef<HTMLVideoElement | null>(null);
+  const mobileStreamRef = useRef<MediaStream | null>(null);
+  const mobileIntervalRef = useRef<any>(null);
 
   // Live Telemetry state
   const [telemetry, setTelemetry] = useState<{
@@ -53,22 +64,130 @@ export const CameraMonitoringPage: React.FC = () => {
   const [streamError, setStreamError] = useState(false);
   const [isCameraEnabled, setIsCameraEnabled] = useState<boolean>(false);
 
+  // Mobile Browser Camera Handlers
+  const startMobileCamera = async (facing: 'user' | 'environment' = mobileFacingMode) => {
+    try {
+      if (mobileStreamRef.current) {
+        mobileStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: facing },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+        audio: false,
+      });
+      mobileStreamRef.current = stream;
+      if (mobileVideoRef.current) {
+        mobileVideoRef.current.srcObject = stream;
+      }
+      setIsCameraEnabled(true);
+      setStreamError(false);
+
+      if (mobileIntervalRef.current) clearInterval(mobileIntervalRef.current);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      const ctx = canvas.getContext('2d');
+
+      mobileIntervalRef.current = setInterval(() => {
+        if (!mobileVideoRef.current || !mobileStreamRef.current) return;
+        if (mobileVideoRef.current.readyState < 2) return;
+
+        ctx?.drawImage(mobileVideoRef.current, 0, 0, 640, 480);
+        canvas.toBlob(async (blob) => {
+          if (!blob) return;
+          const formData = new FormData();
+          formData.append('frame', blob, 'frame.jpg');
+
+          try {
+            const res = await fetch(`${API_BASE_URL}/api/camera/mobile_frame`, {
+              method: 'POST',
+              body: formData,
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data.telemetry) {
+                setTelemetry(data.telemetry);
+                if (data.telemetry.physio) {
+                  setPhysioState((prev) => ({ ...prev, ...data.telemetry.physio }));
+                }
+              }
+            }
+          } catch {
+            // ignore network glitch
+          }
+        }, 'image/jpeg', 0.65);
+      }, 100);
+    } catch (err) {
+      console.warn('Mobile camera permission denied:', err);
+      setStreamError(true);
+      setIsCameraEnabled(false);
+    }
+  };
+
+  const stopMobileCamera = () => {
+    if (mobileIntervalRef.current) {
+      clearInterval(mobileIntervalRef.current);
+      mobileIntervalRef.current = null;
+    }
+    if (mobileStreamRef.current) {
+      mobileStreamRef.current.getTracks().forEach((t) => t.stop());
+      mobileStreamRef.current = null;
+    }
+    if (mobileVideoRef.current) {
+      mobileVideoRef.current.srcObject = null;
+    }
+    setIsCameraEnabled(false);
+  };
+
+  const toggleMobileFacingMode = () => {
+    const nextFacing = mobileFacingMode === 'environment' ? 'user' : 'environment';
+    setMobileFacingMode(nextFacing);
+    if (isCameraEnabled && cameraSource === 'mobile') {
+      startMobileCamera(nextFacing);
+    }
+  };
+
+  // Toggle Camera Power for either Laptop or Mobile input
   const toggleCameraPower = async () => {
+    if (cameraSource === 'mobile') {
+      if (isCameraEnabled) {
+        stopMobileCamera();
+      } else {
+        await startMobileCamera(mobileFacingMode);
+      }
+      return;
+    }
+
+    // Laptop Webcam Mode
     if (isCameraEnabled) {
       try {
-        await fetch('http://localhost:5000/api/camera/stop', { method: 'POST' });
-        await fetch('http://localhost:5000/api/camera/pause', { method: 'POST' });
+        await fetch(`${API_BASE_URL}/api/camera/stop`, { method: 'POST' });
+        await fetch(`${API_BASE_URL}/api/camera/pause`, { method: 'POST' });
       } catch {}
       setIsCameraEnabled(false);
     } else {
       try {
-        await fetch('http://localhost:5000/api/camera/start', { method: 'POST' });
-        await fetch('http://localhost:5000/api/camera/resume', { method: 'POST' });
+        await fetch(`${API_BASE_URL}/api/camera/start`, { method: 'POST' });
+        await fetch(`${API_BASE_URL}/api/camera/resume`, { method: 'POST' });
       } catch {}
       setIsCameraEnabled(true);
       setStreamError(false);
     }
   };
+
+  // Clean up mobile camera on unmount
+  useEffect(() => {
+    return () => {
+      if (mobileIntervalRef.current) clearInterval(mobileIntervalRef.current);
+      if (mobileStreamRef.current) {
+        mobileStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
 
   // Physiotherapy Coach State
   const [activeExercise, setActiveExercise] = useState<string>('knee_flexion');
@@ -150,15 +269,19 @@ export const CameraMonitoringPage: React.FC = () => {
   // Poll live camera and physio telemetry periodically & manage camera pause/resume state
   useEffect(() => {
     if (monitoringMode === 'upload' || !isCameraEnabled) {
-      fetch('http://localhost:5000/api/camera/pause', { method: 'POST' }).catch(() => {});
+      if (cameraSource === 'laptop') {
+        fetch(`${API_BASE_URL}/api/camera/pause`, { method: 'POST' }).catch(() => {});
+      }
       if (monitoringMode === 'upload' || !isCameraEnabled) return;
     } else {
-      fetch('http://localhost:5000/api/camera/resume', { method: 'POST' }).catch(() => {});
+      if (cameraSource === 'laptop') {
+        fetch(`${API_BASE_URL}/api/camera/resume`, { method: 'POST' }).catch(() => {});
+      }
     }
 
     const fetchStatus = async () => {
       try {
-        const res = await fetch('http://localhost:5000/api/camera/status', { signal: AbortSignal.timeout(1500) });
+        const res = await fetch(`${API_BASE_URL}/api/camera/status`, { signal: AbortSignal.timeout(1500) });
         if (res.ok) {
           const data = await res.json();
           setTelemetry(data);
@@ -175,13 +298,13 @@ export const CameraMonitoringPage: React.FC = () => {
     fetchStatus();
     const interval = setInterval(fetchStatus, 800);
     return () => clearInterval(interval);
-  }, [monitoringMode, isCameraEnabled]);
+  }, [monitoringMode, isCameraEnabled, cameraSource]);
 
   // Handle Physiotherapy Exercise Switch
   const handleExerciseChange = async (exerciseKey: string) => {
     setActiveExercise(exerciseKey);
     try {
-      const res = await fetch('http://localhost:5000/api/physio/config', {
+      const res = await fetch(`${API_BASE_URL}/api/physio/config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -202,7 +325,7 @@ export const CameraMonitoringPage: React.FC = () => {
   // Reset Physio Rep Counter
   const handleResetPhysio = async () => {
     try {
-      await fetch('http://localhost:5000/api/physio/reset', { method: 'POST' });
+      await fetch(`${API_BASE_URL}/api/physio/reset`, { method: 'POST' });
       setPhysioState((prev) => ({
         ...prev,
         rep_count: 0,
@@ -248,7 +371,7 @@ export const CameraMonitoringPage: React.FC = () => {
 
       setAnalysisProgress('Processing frames, extracting 17 keypoints & evaluating kinematic rules...');
 
-      const response = await fetch('http://localhost:5000/api/video/analyze', {
+      const response = await fetch(`${API_BASE_URL}/api/video/analyze`, {
         method: 'POST',
         body: formData
       });
@@ -297,7 +420,7 @@ export const CameraMonitoringPage: React.FC = () => {
             </div>
             <div className="mt-4 rounded-2xl overflow-hidden border border-slate-700 bg-black">
               <img
-                src={selectedEvidenceModal.startsWith('http') ? selectedEvidenceModal : `http://localhost:5000${selectedEvidenceModal}`}
+                src={selectedEvidenceModal.startsWith('http') ? selectedEvidenceModal : `${API_BASE_URL}${selectedEvidenceModal}`}
                 alt="Event Evidence"
                 className="w-full h-auto max-h-[60vh] object-contain mx-auto"
               />
@@ -395,47 +518,105 @@ export const CameraMonitoringPage: React.FC = () => {
       {monitoringMode === 'live' && (
         <div className="space-y-6">
           
-          {/* CAMERA PERMISSION & ON/OFF TOGGLE SWITCH CARD */}
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-lg flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
-              <div className={`p-3 rounded-2xl border transition-all ${isCameraEnabled ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border-rose-500/30'}`}>
-                {isCameraEnabled ? <Camera className="w-6 h-6 animate-pulse" /> : <EyeOff className="w-6 h-6" />}
+          {/* CAMERA PERMISSION & HARDWARE SELECTOR CARD */}
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-lg space-y-4">
+            
+            {/* Top Row: Camera Source Selector & Switch */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-300">
+                <span>Select Camera Source:</span>
               </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h4 className="font-extrabold text-sm text-white">Live Camera Control & Permission</h4>
-                  <span className={`px-2.5 py-0.5 text-[10px] font-extrabold rounded-full ${isCameraEnabled ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'}`}>
-                    {isCameraEnabled ? '🟢 CAMERA ACTIVE' : '🔴 CAMERA OFF'}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  {isCameraEnabled
-                    ? 'Webcam is active with live YOLO pose tracking. Click button to turn OFF and release camera.'
-                    : 'Camera is OFF by default for patient privacy. Click button to grant permission & start live webcam.'}
-                </p>
+              <div className="flex items-center gap-2 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isCameraEnabled) toggleCameraPower();
+                    setCameraSource('laptop');
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    cameraSource === 'laptop'
+                      ? 'bg-teal-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Laptop className="w-3.5 h-3.5" />
+                  <span>💻 Laptop Webcam</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isCameraEnabled) toggleCameraPower();
+                    setCameraSource('mobile');
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    cameraSource === 'mobile'
+                      ? 'bg-teal-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>📱 Mobile / Browser Camera</span>
+                </button>
               </div>
             </div>
 
-            <button
-              onClick={toggleCameraPower}
-              className={`px-5 py-2.5 rounded-xl font-extrabold text-xs transition-all flex items-center gap-2 shrink-0 active:scale-95 shadow-md ${
-                isCameraEnabled
-                  ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-rose-600/30'
-                  : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/30'
-              }`}
-            >
-              {isCameraEnabled ? (
-                <>
-                  <EyeOff className="w-4 h-4" />
-                  <span>Turn OFF Camera</span>
-                </>
-              ) : (
-                <>
-                  <Camera className="w-4 h-4" />
-                  <span>Turn ON Live Camera</span>
-                </>
-              )}
-            </button>
+            {/* Bottom Row: Power Toggle & Flip Controls */}
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div className={`p-3 rounded-2xl border transition-all ${isCameraEnabled ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border-rose-500/30'}`}>
+                  {isCameraEnabled ? <Camera className="w-6 h-6 animate-pulse" /> : <EyeOff className="w-6 h-6" />}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <h4 className="font-extrabold text-sm text-white">
+                      {cameraSource === 'mobile' ? 'Mobile Browser Camera' : 'Laptop System Webcam'}
+                    </h4>
+                    <span className={`px-2.5 py-0.5 text-[10px] font-extrabold rounded-full ${isCameraEnabled ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'}`}>
+                      {isCameraEnabled ? '🟢 CAMERA ACTIVE' : '🔴 CAMERA OFF'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {isCameraEnabled
+                      ? `${cameraSource === 'mobile' ? 'Mobile camera' : 'Webcam'} streaming live to YOLO pose detection engine.`
+                      : 'Camera is OFF by default for patient privacy. Click button to grant permission & start.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {cameraSource === 'mobile' && isCameraEnabled && (
+                  <button
+                    onClick={toggleMobileFacingMode}
+                    className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold rounded-xl border border-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer"
+                    title="Flip between front and rear camera"
+                  >
+                    <FlipHorizontal className="w-4 h-4" />
+                    <span className="capitalize">{mobileFacingMode === 'environment' ? 'Rear' : 'Front'}</span>
+                  </button>
+                )}
+
+                <button
+                  onClick={toggleCameraPower}
+                  className={`px-5 py-2.5 rounded-xl font-extrabold text-xs transition-all flex items-center gap-2 shrink-0 active:scale-95 shadow-md cursor-pointer ${
+                    isCameraEnabled
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-rose-600/30'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/30'
+                  }`}
+                >
+                  {isCameraEnabled ? (
+                    <>
+                      <EyeOff className="w-4 h-4" />
+                      <span>Turn OFF Camera</span>
+                    </>
+                  ) : (
+                    <>
+                      <Camera className="w-4 h-4" />
+                      <span>{cameraSource === 'mobile' ? '📱 Turn ON Mobile Camera' : '💻 Turn ON Live Camera'}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -458,25 +639,49 @@ export const CameraMonitoringPage: React.FC = () => {
                 </span>
               </div>
 
-              {/* Real Live MJPEG Stream */}
+              {/* Stream Container: Shows Mobile Browser Stream or Laptop MJPEG Feed */}
               <div className="bg-slate-950 rounded-2xl h-64 border border-slate-800 flex flex-col items-center justify-center relative overflow-hidden">
-                {!streamError ? (
-                  <img
-                    src="http://localhost:5000/video_feed"
-                    alt="YOLO Pose Live Feed"
-                    className="w-full h-full object-contain"
-                    onError={() => setStreamError(true)}
-                  />
+                {cameraSource === 'mobile' ? (
+                  // Mobile Browser Camera Stream
+                  isCameraEnabled ? (
+                    <video
+                      ref={mobileVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex flex-col items-center justify-center p-6 text-center space-y-3">
+                      <div className="w-16 h-16 rounded-full bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-teal-400">
+                        <Smartphone className="w-8 h-8 animate-pulse" />
+                      </div>
+                      <div>
+                        <div className="text-sm font-extrabold text-white">MOBILE CAMERA IDLE</div>
+                        <p className="text-xs text-slate-400 mt-0.5">Click 'Turn ON Mobile Camera' to start monitoring</p>
+                      </div>
+                    </div>
+                  )
                 ) : (
-                  <div className="flex flex-col items-center justify-center p-6 text-center space-y-3">
-                    <div className="w-16 h-16 rounded-full bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-teal-400">
-                      <ShieldCheck className="w-8 h-8 animate-pulse" />
+                  // Laptop MJPEG Stream
+                  !streamError ? (
+                    <img
+                      src={`${API_BASE_URL}/video_feed`}
+                      alt="YOLO Pose Live Feed"
+                      className="w-full h-full object-contain"
+                      onError={() => setStreamError(true)}
+                    />
+                  ) : (
+                    <div className="flex flex-col items-center justify-center p-6 text-center space-y-3">
+                      <div className="w-16 h-16 rounded-full bg-teal-500/10 border border-teal-500/30 flex items-center justify-center text-teal-400">
+                        <ShieldCheck className="w-8 h-8 animate-pulse" />
+                      </div>
+                      <div>
+                        <div className="text-sm font-extrabold text-white">ANONYMIZED EDGE METADATA STREAM</div>
+                        <p className="text-xs text-slate-400 mt-0.5">Monitoring Patient: {currentPatient.name}</p>
+                      </div>
                     </div>
-                    <div>
-                      <div className="text-sm font-extrabold text-white">ANONYMIZED EDGE METADATA STREAM</div>
-                      <p className="text-xs text-slate-400 mt-0.5">Monitoring Patient: {currentPatient.name}</p>
-                    </div>
-                  </div>
+                  )
                 )}
 
                 <div className="absolute bottom-2 left-3 right-3 flex justify-between items-center text-[10px] text-slate-400 bg-slate-950/80 px-2 py-1 rounded-lg backdrop-blur-xs">
@@ -656,7 +861,7 @@ export const CameraMonitoringPage: React.FC = () => {
               <div className="bg-slate-950 rounded-2xl h-72 border border-slate-800 flex items-center justify-center relative overflow-hidden">
                 {!streamError ? (
                   <img
-                    src="http://localhost:5000/video_feed"
+                    src={`${API_BASE_URL}/video_feed`}
                     alt="YOLO Pose Physio Feed"
                     className="w-full h-full object-contain"
                     onError={() => setStreamError(true)}
@@ -958,7 +1163,7 @@ export const CameraMonitoringPage: React.FC = () => {
                         className="rounded-2xl overflow-hidden border border-slate-200 bg-black cursor-pointer hover:opacity-90 transition-opacity relative group"
                       >
                         <img
-                          src={imgUrl.startsWith('http') ? imgUrl : `http://localhost:5000${imgUrl}`}
+                          src={imgUrl.startsWith('http') ? imgUrl : `${API_BASE_URL}${imgUrl}`}
                           alt="Incident Keyframe"
                           className="w-full h-48 object-contain mx-auto"
                         />
@@ -984,7 +1189,7 @@ export const CameraMonitoringPage: React.FC = () => {
 
                 {videoAnalysisResult.report?.report_url && (
                   <a
-                    href={`http://localhost:5000${videoAnalysisResult.report.report_url}`}
+                    href={videoAnalysisResult.report.report_url.startsWith('http') ? videoAnalysisResult.report.report_url : `${API_BASE_URL}${videoAnalysisResult.report.report_url}`}
                     target="_blank"
                     rel="noreferrer"
                     className="px-6 py-3 bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs rounded-xl shadow-md transition-all flex items-center gap-2"

@@ -11,6 +11,7 @@ from werkzeug.utils import secure_filename
 from typing import Optional, Dict, Any, List
 import cv2
 import numpy as np
+import base64
 
 import config
 from ai.notifications import notification_service, send_ntfy_alert, send_fall_alert, send_tinkerstream_alert
@@ -487,6 +488,150 @@ def stop_camera():
     LIVE_CAMERA_PAUSED = True
     camera_manager.stop()
     return jsonify({"status": "success", "paused": True, "camera_enabled": False, "camera_connected": False})
+
+@app.route("/api/camera/mobile_frame", methods=["POST"])
+def receive_mobile_frame():
+    """
+    Mobile Device Browser Camera Frame Endpoint:
+    Accepts live JPEG frames sent from mobile phone browsers (Android/iOS) via getUserMedia(),
+    runs the frame through the exact existing YOLOv8 pose detector and activity rules pipeline,
+    and returns real-time detection, posture, risk level, and physiotherapy metrics.
+    Completely isolated from the laptop camera capture state.
+    """
+    frame_bytes = None
+    if "frame" in request.files:
+        frame_bytes = request.files["frame"].read()
+    elif "image" in request.files:
+        frame_bytes = request.files["image"].read()
+    elif request.data and request.content_type in ("image/jpeg", "image/png", "application/octet-stream"):
+        frame_bytes = request.data
+    else:
+        json_data = request.get_json(silent=True) or {}
+        b64_data = json_data.get("image") or json_data.get("frame")
+        if b64_data:
+            if "," in b64_data:
+                b64_data = b64_data.split(",", 1)[1]
+            try:
+                frame_bytes = base64.b64decode(b64_data)
+            except Exception:
+                frame_bytes = None
+
+    if not frame_bytes:
+        return jsonify({"status": "error", "message": "No valid frame data provided."}), 400
+
+    nparr = np.frombuffer(frame_bytes, np.uint8)
+    frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    if frame is None or frame.size == 0:
+        return jsonify({"status": "error", "message": "Failed to decode image frame."}), 400
+
+    h, w = frame.shape[:2]
+    now = time.time()
+
+    # Run existing YOLO Pose detection and activity analysis
+    detection = pose_detector.detect(frame, draw_overlay=False)
+    analysis = activity_analyzer.analyze(detection, (h, w))
+
+    # IoT alert state update
+    fall_detected = (analysis.get("activity") == "CONFIRMED_FALL" or analysis.get("risk_level") == "critical")
+    update_alert_state(fall_detected)
+
+    # Confirmed Fall / Activity event evidence creation
+    if analysis.get("is_confirmed_event"):
+        event_type = analysis.get("screenshot_event") or analysis.get("activity", "NORMAL")
+        risk_level = analysis.get("risk_level", "stable")
+        logger.info(f"CONFIRMED CAPTURE EVENT (MOBILE): {event_type} ({risk_level}) for Patient {config.PATIENT_ID}")
+
+        evidence_frame = frame.copy()
+        if detection.get("detected"):
+            evidence_frame = pose_detector.draw_pose_overlay(
+                evidence_frame,
+                detection.get("keypoints", []),
+                detection.get("keypoints_conf", []),
+                detection.get("bbox"),
+                detection.get("confidence", 0.0)
+            )
+
+        event_result = handle_confirmed_event(
+            frame=evidence_frame,
+            patient_id=config.PATIENT_ID,
+            event_type=event_type,
+            risk_level=risk_level,
+            confidence=float(detection.get("confidence", 0.0)),
+            source="mobile_camera"
+        )
+
+        new_alert = {
+            "id": event_result["alert_id"],
+            "patientId": config.PATIENT_ID,
+            "patientName": "Rahul Sharma" if config.PATIENT_ID == "P-101" else f"Patient {config.PATIENT_ID}",
+            "title": f"CRITICAL INCIDENT - {event_type}" if risk_level == "critical" else f"PATIENT EVENT - {event_type}",
+            "eventType": event_type,
+            "message": f"Real YOLO Pose detector captured {event_type} via mobile camera stream.",
+            "time": event_result["timestamp"],
+            "timestamp": event_result["timestamp_iso"],
+            "severity": risk_level,
+            "riskLevel": risk_level,
+            "confidence": float(detection.get("confidence", 0.0)),
+            "location": "Patient Room / Bedside (Mobile Camera)",
+            "acknowledged": risk_level != "critical",
+            "caregiverStatus": "pending" if risk_level == "critical" else "info",
+            "screenshotUrl": event_result["screenshot_url"],
+            "ntfyStatus": "delivered" if event_result.get("ntfy", {}).get("success") else ("failed" if event_result.get("ntfy", {}).get("status_code") else "not_sent"),
+            "ntfyTopic": config.NTFY_TOPIC,
+            "source": "mobile_camera",
+            "caregiverPhone": config.CAREGIVER_PHONE
+        }
+        ALERTS_DB.insert(0, new_alert)
+
+    # Process Physiotherapy & ROM Keypoint Telemetry
+    physio_telemetry = physio_coach.process_keypoints(
+        detection.get("keypoints", []),
+        detection.get("keypoints_conf", []),
+        sim_time=now
+    )
+
+    # Synchronize telemetry dictionary
+    with frame_lock:
+        LATEST_TELEMETRY.update({
+            "camera_connected": True,
+            "camera_resolution": f"{w}x{h}",
+            "yolo_model": config.YOLO_MODEL_PATH,
+            "yolo_img_size": config.YOLO_IMG_SIZE,
+            "yolo_inference_fps": config.YOLO_INFERENCE_FPS,
+            "device": config.DEVICE.upper(),
+            "avg_inference_time_ms": pose_detector.avg_inference_time_ms,
+            "activity": analysis["activity"],
+            "risk_level": analysis["risk_level"],
+            "confidence": float(detection.get("confidence", 0.0)),
+            "details": analysis["details"],
+            "torso_angle": analysis.get("torso_angle", 0.0),
+            "fall_counter": analysis.get("fall_counter", 0),
+            "standing_counter": analysis.get("standing_counter", 0),
+            "latest_event": analysis.get("screenshot_event") or analysis.get("activity"),
+            "patient_id": config.PATIENT_ID,
+            "source": "mobile_camera",
+            "fps": 12.0,
+            "caregiver_phone": config.CAREGIVER_PHONE,
+            "physio": physio_telemetry,
+            "timestamp": datetime.now().strftime("%I:%M:%S %p"),
+            "last_update": now
+        })
+
+    return jsonify({
+        "status": "success",
+        "activity": analysis.get("activity", "NORMAL"),
+        "risk_level": analysis.get("risk_level", "stable"),
+        "confidence": float(detection.get("confidence", 0.0)),
+        "torso_angle": analysis.get("torso_angle", 0.0),
+        "fall_counter": analysis.get("fall_counter", 0),
+        "details": analysis.get("details", ""),
+        "detected": bool(detection.get("detected")),
+        "keypoints": detection.get("keypoints", []),
+        "keypoints_conf": detection.get("keypoints_conf", []),
+        "bbox": detection.get("bbox"),
+        "physio": physio_telemetry,
+        "telemetry": LATEST_TELEMETRY
+    }), 200
 
 @app.route("/test-fall", methods=["GET", "POST"])
 @app.route("/test-alert", methods=["GET", "POST"])
@@ -1110,6 +1255,13 @@ def consultation_get_room(room_id):
     """Query consultation room metadata."""
     info = consultation_manager.get_room_info(room_id)
     return jsonify(info), 200 if info.get("exists") else 404
+
+
+@app.route("/api/consultation/ice_config", methods=["GET"])
+def consultation_get_ice_config():
+    """Query STUN/TURN ICE server configuration."""
+    config_data = consultation_manager.get_ice_servers_config()
+    return jsonify(config_data), 200
 
 
 if __name__ == "__main__":
